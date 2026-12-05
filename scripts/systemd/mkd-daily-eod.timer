@@ -1,0 +1,10 @@
+[Unit]
+Description=Schedule MKD daily collection after the UTC session date has ended
+
+[Timer]
+OnCalendar=Tue..Sat *-*-* 01:00:00 UTC
+Persistent=true
+Unit=mkd-daily-eod.service
+
+[Install]
+WantedBy=timers.target

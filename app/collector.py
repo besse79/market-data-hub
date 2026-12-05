@@ -7,6 +7,11 @@ import logging
 import time
 from datetime import date, datetime, timedelta, timezone
 from numbers import Real
+from types import SimpleNamespace
+from urllib.error import HTTPError, URLError
+
+from curl_cffi.requests.exceptions import RequestException
+from yfinance.exceptions import YFRateLimitError
 from app.validation import decimal, InvalidMarketData
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -16,6 +21,27 @@ from app.ingestion import import_bar
 from app.providers.yahoo import yahoo_daily_record
 
 LOG = logging.getLogger(__name__)
+
+class IncompleteYahooCandle(ValueError):
+    def __init__(self, symbol: str, session_date: date):
+        self.session_date = session_date
+        super().__init__(f"Yahoo incomplete OHLCV {symbol} {session_date}")
+
+
+def retryable_error(exc, end):
+    if isinstance(exc, IncompleteYahooCandle):
+        return exc.session_date == end - timedelta(days=1)
+    if isinstance(exc, YFRateLimitError):
+        return True
+    if isinstance(exc, HTTPError):
+        return exc.code in (408, 429, 500, 502, 503, 504)
+    if isinstance(exc, RequestException):
+        status = getattr(exc.response, "status_code", None)
+        return status in (408, 429, 500, 502, 503, 504) or exc.code in (6, 7, 18, 28, 52, 55, 56)
+    if isinstance(exc, URLError):
+        exc = exc.reason
+    return isinstance(exc, (TimeoutError, ConnectionError))
+
 
 def fetch_yahoo(symbol: str, start: date, end: date):
     """Fetch unadjusted daily OHLCV. end is exclusive; caller checks freshness."""
@@ -33,7 +59,7 @@ def fetch_yahoo(symbol: str, start: date, end: date):
     result = []
     for idx, row in frame.iterrows():
         if row[list(required)].isna().any():
-            raise ValueError(f"Yahoo incomplete OHLCV {symbol} {idx}")
+            raise IncompleteYahooCandle(symbol, idx.date())
         result.append((idx.date(), row))
     return result
 
@@ -81,6 +107,35 @@ def collect_one(db: Session, *, instrument_id, symbol: str, currency: str,
         stats[import_bar(db, raw, dry_run=dry_run)] += 1
     return stats
 
+def collect_checkpoint(db, ident, *, start, end, dry_run, retry_delay):
+    identity = {"instrument_id": str(ident.instrument_id), "symbol": ident.symbol,
+                "currency": ident.currency}
+    mic = ident.mic
+    failures = []
+    for attempt in (1, 2):
+        try:
+            stats = collect_one(db, **identity, start=start, end=end, dry_run=dry_run)
+            if dry_run:
+                db.rollback()
+            else:
+                db.commit()
+            LOG.info("collected %s %s attempt=%s %s", identity["symbol"], mic, attempt, stats)
+            if failures:
+                stats["attempt_errors"] = failures
+            return stats
+        except Exception as exc:
+            db.rollback()
+            temporary = retryable_error(exc, end)
+            retry = temporary and attempt == 1
+            failure = {**identity, "mic": mic, "attempt": attempt, "temporary": temporary,
+                       "type": type(exc).__name__, "message": str(exc)[:500]}
+            failures.append(failure)
+            LOG.exception("EOD failure %s range=[%s,%s) retry=%s", failure, start, end, retry)
+            if not retry:
+                return {"error": True, "attempt_errors": failures}
+            time.sleep(retry_delay)
+
+
 def run(*, start: date, end: date, limit: int, dry_run: bool, delay: float, offset: int = 0):
     if limit < 1 or delay < 0 or offset < 0:
         raise ValueError("invalid limit/delay")
@@ -92,23 +147,16 @@ def run(*, start: date, end: date, limit: int, dry_run: bool, delay: float, offs
             Identifier.provider == "yahoo", Identifier.currency.in_(("EUR", "USD")), Identifier.valid_from <= at,
             (Identifier.valid_to.is_(None) | (Identifier.valid_to > at))
         ).order_by(Identifier.symbol, Identifier.mic, Identifier.id).offset(offset).limit(limit)).scalars().all()
-        for ident in ids:
-            try:
-                # Each instrument is its own transaction/checkpoint.
-                # Do not skip older missing dates: replay full requested range safely.
-                stats = collect_one(db, instrument_id=ident.instrument_id,
-                                    symbol=ident.symbol, currency=ident.currency,
-                                    start=start, end=end, dry_run=dry_run)
-                if dry_run:
-                    db.rollback()
-                else:
-                    db.commit()
-                results.append((ident.symbol, stats))
-                LOG.info("collected %s %s", ident.symbol, stats)
-            except Exception:
-                db.rollback()
-                LOG.exception("failed instrument %s; next instrument continues", ident.symbol)
-                results.append((ident.symbol, {"error": True}))
+        instruments = [
+            SimpleNamespace(symbol=ident.symbol, currency=ident.currency, mic=ident.mic,
+                            instrument_id=ident.instrument_id)
+            for ident in ids
+        ]
+        for ident in instruments:
+            stats = collect_checkpoint(
+                db, ident, start=start, end=end, dry_run=dry_run, retry_delay=max(3, delay)
+            )
+            results.append((ident.symbol, stats))
             if delay:
                 time.sleep(delay)
     return results
