@@ -4,6 +4,7 @@ Only invokes MKD collector. No connection to W is made.
 """
 import argparse
 import json
+import logging
 from datetime import date, datetime, timezone
 from pathlib import Path
 from sqlalchemy import select, func
@@ -34,7 +35,9 @@ def collect_all(*, start: date, end: date, batch_size: int = 100,
             raise RuntimeError(f"universe changed during collection at offset {offset}: expected {expected}, got {len(batch)}")
         results.extend(batch)
     failed = [symbol for symbol, stats in results if "error" in stats]
-    return {"expected": count, "processed": len(results),
+    errors = [failure for _, stats in results for failure in stats.get("attempt_errors", ())]
+    recovered = [symbol for symbol, stats in results if "error" not in stats and stats.get("attempt_errors")]
+    return {"errors": errors, "recovered_on_retry": recovered, "expected": count, "processed": len(results),
             "failed": failed, "success": not failed, "dry_run": dry_run,
             "start": start.isoformat(), "end_exclusive": end.isoformat()}
 
@@ -47,12 +50,15 @@ def main():
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
     result = collect_all(start=args.start, end=args.end,
                          batch_size=args.batch_size, delay=args.delay,
                          dry_run=args.dry_run)
     payload = json.dumps(result, indent=2)
     if args.output:
-        args.output.write_text(payload + "\n", encoding="utf-8")
+        pending = args.output.with_suffix(".tmp")
+        pending.write_text(payload + "\n", encoding="utf-8")
+        pending.replace(args.output)
     print(payload)
     if not result["success"]:
         raise SystemExit(1)
