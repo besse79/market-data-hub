@@ -7,6 +7,7 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 from app.ingestion import import_bar
 from app.models import Bar, Instrument
+from app.validation import InvalidMarketData
 
 @pytest.fixture
 def db():
@@ -83,3 +84,24 @@ def test_yahoo_revision_does_not_promote_legacy_history(db):
         (1, "legacy_unverified"), (2, "staged_unverified")]
     assert saved[0].published_at is None
     assert saved[0].first_available_at is None
+
+
+def test_shared_temporal_reference_persists_valid_and_rejects_future_without_write(db):
+    i = uuid4()
+    db.add(Instrument(id=i, name="Temporal validation fixture", asset_type="equity", status="active"))
+    db.flush()
+    reference = datetime(2026, 11, 14, 12, tzinfo=timezone.utc)
+    valid = record(i)
+    valid["provider"] = "yahoo"
+    assert import_bar(db, valid, validation_time=reference) == "created"
+    saved = db.scalars(select(Bar).where(Bar.instrument_id == i)).all()
+    assert len(saved) == 1
+    assert saved[0].quality_status == "staged_unverified"
+
+    future = record(i)
+    future["session_date"] = "2026-11-14"
+    future_at = datetime(2026, 11, 15, 12, tzinfo=timezone.utc).isoformat()
+    future.update(provider="yahoo", published_at=future_at, first_available_at=future_at)
+    with pytest.raises(InvalidMarketData, match="future publication"):
+        import_bar(db, future, validation_time=reference)
+    assert db.query(Bar).filter(Bar.instrument_id == i).count() == 1

@@ -9,11 +9,11 @@ def test_fetch_normalize_import(monkeypatch):
     from app import collector
     saved = []
     monkeypatch.setattr(collector, "import_bar",
-                        lambda db, raw, dry_run=False: saved.append(raw) or "created")
+                        lambda db, raw, dry_run=False, **kwargs: saved.append(raw) or "created")
     sample = {"Open": 10, "High": 12, "Low": 9, "Close": 11, "Volume": 100}
     fetch = Mock(return_value=[(date(2026, 11, 13), sample)])
     result = collect_one(object(), instrument_id=uuid4(), symbol="TEST",
-                         currency="EUR", start=date(2026, 11, 13),
+                         mic="XNYS", currency="EUR", start=date(2026, 11, 13),
                          end=date(2026, 11, 14), fetch=fetch)
     assert result["created"] == 1
     assert saved[0]["provider"] == "yahoo"
@@ -23,7 +23,7 @@ def test_fetch_normalize_import(monkeypatch):
 def test_reject_out_of_range_provider_row():
     sample = {"Open": 10, "High": 12, "Low": 9, "Close": 11, "Volume": 100}
     with pytest.raises(ValueError, match="out-of-range"):
-        collect_one(object(), instrument_id=uuid4(), symbol="TEST", currency="EUR",
+        collect_one(object(), instrument_id=uuid4(), symbol="TEST", mic="XNYS", currency="EUR",
                     start=date(2026, 11, 13), end=date(2026, 11, 14),
                     fetch=lambda *args: [(date(2026, 11, 12), sample)])
 
@@ -32,22 +32,22 @@ def test_reject_duplicate_session_before_second_import(monkeypatch):
     from app import collector
     saved = []
     monkeypatch.setattr(collector, "import_bar",
-                        lambda db, raw, dry_run=False: saved.append(raw) or "created")
+                        lambda db, raw, dry_run=False, **kwargs: saved.append(raw) or "created")
     session = date(2026, 11, 13)
     sample = {"Open": 10, "High": 12, "Low": 9, "Close": 11, "Volume": 100}
     with pytest.raises(ValueError, match="duplicate Yahoo candle"):
-        collect_one(object(), instrument_id=uuid4(), symbol="DUP", currency="EUR",
+        collect_one(object(), instrument_id=uuid4(), symbol="DUP", mic="XNYS", currency="EUR",
                     start=session, end=date(2026, 11, 14),
                     fetch=lambda *args: [(session, sample), (session, sample)])
-    assert len(saved) == 1
+    assert len(saved) == 0
 
 
 def test_empty_provider_response_is_not_success(monkeypatch):
     from app import collector
     save = Mock()
     monkeypatch.setattr(collector, 'import_bar', save)
-    with pytest.raises(ValueError, match='no candles'):
-        collect_one(object(), instrument_id=uuid4(), symbol='EMPTY', currency='EUR',
+    with pytest.raises(collector.IncompleteYahooHistory, match='incomplete history'):
+        collect_one(object(), instrument_id=uuid4(), symbol='EMPTY', mic='XNYS', currency='EUR',
                     start=date(2026, 11, 9), end=date(2026, 11, 14),
                     fetch=lambda *args: [])
     save.assert_not_called()
@@ -57,7 +57,7 @@ def test_empty_provider_response_is_not_success(monkeypatch):
 def test_trading_currency_rejected_before_fetch(currency):
     fetch = Mock()
     with pytest.raises(ValueError, match="EUR/USD"):
-        collect_one(object(), instrument_id=uuid4(), symbol="TEST",
+        collect_one(object(), instrument_id=uuid4(), symbol="TEST", mic="XNYS",
                     currency=currency, start=date(2026, 11, 13),
                     end=date(2026, 11, 14), fetch=fetch)
     fetch.assert_not_called()
@@ -67,10 +67,10 @@ def test_pandas_volume_promoted_to_float(monkeypatch):
     import pandas as pd
     from app import collector
     saved = []
-    monkeypatch.setattr(collector, "import_bar", lambda db, raw, dry_run=False: saved.append(raw) or "created")
+    monkeypatch.setattr(collector, "import_bar", lambda db, raw, dry_run=False, **kwargs: saved.append(raw) or "created")
     frame = pd.DataFrame({"Open": [10.5], "High": [12.0], "Low": [9.0], "Close": [11.0], "Volume": [100]})
     row = next(frame.iterrows())[1]
-    collect_one(object(), instrument_id=uuid4(), symbol="TEST", currency="USD",
+    collect_one(object(), instrument_id=uuid4(), symbol="TEST", mic="XNYS", currency="USD",
                 start=date(2026, 11, 13), end=date(2026, 11, 14),
                 fetch=lambda *args: [(date(2026, 11, 13), row)])
     assert saved[0]["volume"] == 100
