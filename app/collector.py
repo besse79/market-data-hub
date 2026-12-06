@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 from app.db import SessionLocal
 from app.models import Identifier
 from app.ingestion import import_bar
+from app.market_calendar import expected_sessions
 from app.providers.yahoo import yahoo_daily_record
 
 LOG = logging.getLogger(__name__)
@@ -28,9 +29,33 @@ class IncompleteYahooCandle(ValueError):
         super().__init__(f"Yahoo incomplete OHLCV {symbol} {session_date}")
 
 
-def retryable_error(exc, end):
-    if isinstance(exc, IncompleteYahooCandle):
-        return exc.session_date == end - timedelta(days=1)
+class IncompleteYahooHistory(ValueError):
+    def __init__(self, symbol: str, mic: str, expected, received):
+        self.expected_sessions = tuple(expected)
+        self.received_sessions = tuple(sorted(received))
+        self.missing_sessions = tuple(sorted(set(self.expected_sessions) - set(self.received_sessions)))
+        super().__init__(
+            f"Yahoo incomplete history {symbol} {mic}: "
+            f"expected={len(self.expected_sessions)} received={len(self.received_sessions)} "
+            f"missing={[d.isoformat() for d in self.missing_sessions]} "
+            f"received_sessions={[d.isoformat() for d in self.received_sessions]}"
+        )
+
+
+def retryable_error(exc, end, *, mic=None, start=None):
+    if isinstance(exc, (IncompleteYahooCandle, IncompleteYahooHistory)):
+        if mic is None or start is None:
+            return False
+        try:
+            sessions = expected_sessions(mic, start, end)
+        except ValueError:
+            return False
+        if not sessions:
+            return False
+        latest_expected = sessions[-1]
+        if isinstance(exc, IncompleteYahooCandle):
+            return exc.session_date == latest_expected
+        return latest_expected in exc.missing_sessions
     if isinstance(exc, YFRateLimitError):
         return True
     if isinstance(exc, HTTPError):
@@ -73,19 +98,24 @@ def yahoo_volume(value):
     return int(n)
 
 
-def collect_one(db: Session, *, instrument_id, symbol: str, currency: str,
+def collect_one(db: Session, *, instrument_id, symbol: str, mic: str, currency: str,
                 start: date, end: date, dry_run=False, fetch=fetch_yahoo):
     if currency not in ("EUR", "USD"):
         raise ValueError("Trading Factory requires EUR/USD")
     if end <= start:
         raise ValueError("end must be after start")
-    if end > datetime.now(timezone.utc).date() + timedelta(days=1):
+    range_reference = datetime.now(timezone.utc)
+    if end > range_reference.date() + timedelta(days=1):
         raise ValueError("future collection range")
-    rows = list(fetch(symbol, start, end))
-    if not rows:
-        raise ValueError(f"Yahoo returned no candles for {symbol} in requested range")
-    observed_at = datetime.now(timezone.utc)
+    expected = expected_sessions(mic, start, end)
     stats = {"created": 0, "revised": 0, "unchanged": 0}
+    if not expected:
+        LOG.info("no exchange sessions in collection range symbol=%s mic=%s start=%s end=%s",
+                 symbol, mic, start, end)
+        return stats
+    operation_started_ns = time.monotonic_ns()
+    rows = list(fetch(symbol, start, end))
+    observed_at = datetime.now(timezone.utc)
     seen_dates = set()
     for session_date, row in rows:
         if session_date in seen_dates:
@@ -93,23 +123,39 @@ def collect_one(db: Session, *, instrument_id, symbol: str, currency: str,
         seen_dates.add(session_date)
         if not start <= session_date < end:
             raise ValueError("provider returned out-of-range candle")
+    non_sessions = sorted(seen_dates - set(expected))
+    if non_sessions:
+        raise ValueError(
+            f"Yahoo returned non-session dates for {symbol} {mic}: "
+            f"{[d.isoformat() for d in non_sessions]}"
+        )
+    missing_sessions = sorted(set(expected) - seen_dates)
+    if missing_sessions:
+        raise IncompleteYahooHistory(symbol, mic, expected, seen_dates)
+    if not rows:
+        raise IncompleteYahooHistory(symbol, mic, expected, seen_dates)
+    for session_date, row in rows:
+        provider_timestamp = getattr(getattr(row, "name", None), "isoformat", None)
+        provider_timestamp = provider_timestamp() if provider_timestamp else session_date.isoformat()
         bar = yahoo_daily_record(
             instrument_id=str(instrument_id), session_date=session_date,
             currency=currency, open=row["Open"], high=row["High"],
             low=row["Low"], close=row["Close"], volume=yahoo_volume(row["Volume"]),
-            observed_at=observed_at,
+            observed_at=observed_at, validation_time=observed_at,
+            symbol=symbol, mic=mic, provider_timestamp=provider_timestamp,
+            operation_started_ns=operation_started_ns,
         )
         raw = dict(instrument_id=str(bar.instrument_id), session_date=bar.session_date.isoformat(),
                    provider=bar.provider, currency=bar.currency, open=str(bar.open),
                    high=str(bar.high), low=str(bar.low), close=str(bar.close),
                    volume=bar.volume, published_at=bar.published_at.isoformat(),
                    first_available_at=bar.first_available_at.isoformat())
-        stats[import_bar(db, raw, dry_run=dry_run)] += 1
+        stats[import_bar(db, raw, dry_run=dry_run, validation_time=observed_at)] += 1
     return stats
 
 def collect_checkpoint(db, ident, *, start, end, dry_run, retry_delay):
     identity = {"instrument_id": str(ident.instrument_id), "symbol": ident.symbol,
-                "currency": ident.currency}
+                "currency": ident.currency, "mic": ident.mic}
     mic = ident.mic
     failures = []
     for attempt in (1, 2):
@@ -125,7 +171,7 @@ def collect_checkpoint(db, ident, *, start, end, dry_run, retry_delay):
             return stats
         except Exception as exc:
             db.rollback()
-            temporary = retryable_error(exc, end)
+            temporary = retryable_error(exc, end, mic=mic, start=start)
             retry = temporary and attempt == 1
             failure = {**identity, "mic": mic, "attempt": attempt, "temporary": temporary,
                        "type": type(exc).__name__, "message": str(exc)[:500]}

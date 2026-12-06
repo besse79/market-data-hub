@@ -9,7 +9,7 @@ from app import collector
 
 START = date(2026, 11, 28)
 END = date(2026, 12, 5)
-IDENT = SimpleNamespace(symbol="SPY", instrument_id="id", currency="USD", mic="ARCX")
+IDENT = SimpleNamespace(symbol="SPY", instrument_id="id", currency="USD", mic="XNYS")
 
 
 def test_temporary_retries_only_the_failed_identity(monkeypatch):
@@ -22,7 +22,7 @@ def test_temporary_retries_only_the_failed_identity(monkeypatch):
 
     assert result["created"] == 1
     assert result["attempt_errors"][0]["message"] == "provider timeout"
-    expected = call(db, instrument_id="id", symbol="SPY", currency="USD", start=START, end=END, dry_run=False)
+    expected = call(db, instrument_id="id", symbol="SPY", currency="USD", mic="XNYS", start=START, end=END, dry_run=False)
     assert outcomes.call_args_list == [expected, expected]
     assert db.mock_calls == [call.rollback(), call.commit()]
 

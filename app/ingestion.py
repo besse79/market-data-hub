@@ -5,11 +5,18 @@ Source adapters supply normalized records. No connection to consumer databases.
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from decimal import Decimal
+import logging
 from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from app.models import Bar
 from app.validation import InvalidMarketData, validate_bar
+
+LOG = logging.getLogger(__name__)
+
+
+def _delta_microseconds(delta):
+    return delta.days * 86_400_000_000 + delta.seconds * 1_000_000 + delta.microseconds
 
 @dataclass(frozen=True)
 class DailyBar:
@@ -25,7 +32,7 @@ class DailyBar:
     published_at: datetime
     first_available_at: datetime
 
-def normalize_bar(raw: dict) -> DailyBar:
+def normalize_bar(raw: dict, *, validation_time: datetime | None = None) -> DailyBar:
     try:
         instrument_id = UUID(str(raw["instrument_id"]))
         session_date = date.fromisoformat(str(raw["session_date"]))
@@ -47,20 +54,36 @@ def normalize_bar(raw: dict) -> DailyBar:
         raise InvalidMarketData("first_available_at precedes publication")
     if session_date > published_at.date():
         raise InvalidMarketData("session date after publication")
-    now = datetime.now(timezone.utc)
+    now = validation_time if validation_time is not None else datetime.now(timezone.utc)
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise InvalidMarketData("validation_time must be timezone-aware")
+    now = now.astimezone(timezone.utc)
     if published_at > now:
+        LOG.error(
+            "future market-data publication rejected provider=%s session_date=%s "
+            "raw_published_at=%s raw_first_available_at=%s validator_now_utc=%s delta_us=%d",
+            provider, session_date, published_at.isoformat(), first_available_at.isoformat(),
+            now.isoformat(), _delta_microseconds(published_at - now),
+        )
         raise InvalidMarketData("future publication")
     if first_available_at > now:
+        LOG.error(
+            "future market-data first availability rejected provider=%s session_date=%s "
+            "raw_published_at=%s raw_first_available_at=%s validator_now_utc=%s delta_us=%d",
+            provider, session_date, published_at.isoformat(), first_available_at.isoformat(),
+            now.isoformat(), _delta_microseconds(first_available_at - now),
+        )
         raise InvalidMarketData("future first availability")
     return DailyBar(instrument_id, session_date, provider, currency,
                     open_, high, low, close, volume, published_at, first_available_at)
 
-def import_bar(db: Session, raw: dict, *, dry_run: bool = False) -> str:
+def import_bar(db: Session, raw: dict, *, dry_run: bool = False,
+               validation_time: datetime | None = None) -> str:
     """Import one EOD bar, preserving revisions; caller owns transaction.
 
     Identical re-imports are no-ops. Corrections append a revision and retain history.
     """
-    b = normalize_bar(raw)
+    b = normalize_bar(raw, validation_time=validation_time)
     rows = db.scalars(select(Bar).where(
         Bar.instrument_id == b.instrument_id,
         Bar.session_date == b.session_date,
