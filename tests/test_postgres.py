@@ -105,3 +105,17 @@ def test_shared_temporal_reference_persists_valid_and_rejects_future_without_wri
     with pytest.raises(InvalidMarketData, match="future publication"):
         import_bar(db, future, validation_time=reference)
     assert db.query(Bar).filter(Bar.instrument_id == i).count() == 1
+
+
+def test_yahoo_subscale_float_reimport_is_unchanged_at_numeric_storage_scale(db):
+    i = uuid4()
+    db.add(Instrument(id=i, name="Numeric scale fixture", asset_type="equity", status="active"))
+    db.flush()
+    row = record(i)
+    row.update(provider="yahoo", open="122.19000244140625", high="122.69999694824219",
+               low="121.31999969482422", close="121.37000274658203")
+    assert import_bar(db, row) == "created"
+    assert import_bar(db, row) == "unchanged"
+    saved = db.scalars(select(Bar).where(Bar.instrument_id == i)).all()
+    assert len(saved) == 1
+    assert str(saved[0].open) == "122.19000244"

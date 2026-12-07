@@ -4,7 +4,7 @@ Source adapters supply normalized records. No connection to consumer databases.
 """
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 import logging
 from uuid import UUID
 from sqlalchemy import select
@@ -13,6 +13,7 @@ from app.models import Bar
 from app.validation import InvalidMarketData, validate_bar
 
 LOG = logging.getLogger(__name__)
+PRICE_QUANTUM = Decimal("0.00000001")
 
 
 def _delta_microseconds(delta):
@@ -92,7 +93,8 @@ def import_bar(db: Session, raw: dict, *, dry_run: bool = False,
     if rows:
         last = rows[0]
         same = (last.currency == b.currency and
-                all(Decimal(getattr(last, k)) == getattr(b, k)
+                all(Decimal(getattr(last, k)) == getattr(b, k).quantize(
+                    PRICE_QUANTUM, rounding=ROUND_HALF_UP)
                     for k in ("open", "high", "low", "close")) and
                 last.volume == b.volume)
         if same and not (b.provider == "yahoo" and last.quality_status == "legacy_unverified"):
