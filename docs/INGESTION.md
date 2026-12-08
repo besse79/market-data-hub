@@ -6,7 +6,9 @@
 
 Contrat de ligne: `instrument_id` UUID existant dans MKD, `session_date` ISO, `provider`, `currency`, `open`, `high`, `low`, `close`, `volume` entier, `published_at` et `first_available_at` ISO avec fuseau.
 
-**Limites actuelles :** aucune collecte Yahoo, aucun import W, aucune planification quotidienne, aucun checkpoint de reprise et aucune sauvegarde/restauration automatisée n'est encore livrée. La validation d'un fournisseur gratuit et des droits de réutilisation précède son branchement. Les tests d'intégration PostgreSQL et la recette WSL sont encore requis. Ne pas basculer W.
+Le collecteur Yahoo EOD, ses transactions par identifiant, la journalisation des erreurs et le timer systemd sont livrés. Le timer est fixé à 13:00 UTC du mardi au samedi : le cycle précédent à 01:00 UTC a rejeté les clôtures Yahoo incomplètes pour 800/800 identifiants, tandis qu'un contrôle ciblé plusieurs heures plus tard a obtenu les barres complètes pour les symboles retestés. Les contrôles OHLCV/calendrier et `staged_unverified` restent inchangés. L'heure tardive réduit le risque de lire une bougie non publiée; elle ne garantit pas une complétude, et chaque échec restera signalé avec `success=false`.
+
+Le prochain rapport exhaustif et le prochain cycle systemd restent les preuves d'acceptation requises. Aucun changement de provenance ou de statut qualité n'est inclus dans le décalage d'horaire.
 
 Issues: #3, #7, #8, #10. PR #12.
 
