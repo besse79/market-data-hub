@@ -70,8 +70,17 @@ def bars(instrument_id: UUID, start: date, end: date, as_of: datetime,
     at = cutoff(as_of)
     if end < start or end > at.date():
         raise HTTPException(422, "invalid date range")
-    if provider is None:
+    if not provider or not provider.strip():
         raise HTTPException(422, "provider required to prevent ambiguous multi-source bars")
+    identities = list(db.scalars(select(Identifier).where(
+        Identifier.instrument_id == instrument_id, Identifier.provider == provider,
+        Identifier.currency.in_(("EUR", "USD")), Identifier.valid_from <= at,
+        (Identifier.valid_to.is_(None) | (Identifier.valid_to > at))).limit(2)))
+    if not identities:
+        raise HTTPException(404, "no active EUR/USD provider identifier")
+    if len(identities) != 1:
+        raise HTTPException(409, "ambiguous active EUR/USD provider identifier")
+    identity = identities[0]
     latest = select(Bar.instrument_id, Bar.session_date, Bar.provider, func.max(Bar.revision).label("revision")).where(
         Bar.published_at <= at, Bar.first_available_at <= at
     ).group_by(Bar.instrument_id, Bar.session_date, Bar.provider).subquery()
@@ -80,17 +89,26 @@ def bars(instrument_id: UUID, start: date, end: date, as_of: datetime,
         Bar.provider == latest.c.provider, Bar.revision == latest.c.revision
     )).where(
         Bar.instrument_id == instrument_id, Bar.provider == provider, Bar.session_date >= start, Bar.session_date <= end,
+        Bar.currency == identity.currency,
         Bar.published_at <= at, Bar.first_available_at <= at, Bar.quality_status == "valid"
     ).order_by(Bar.session_date, Bar.provider, Bar.revision.desc()).limit(limit + 1)).all()
     if not rows:
         raise HTTPException(404, "no certified bars at as_of")
     if len(rows) > limit:
         raise HTTPException(422, "result exceeds limit; narrow date range")
-    return {"instrument_id": instrument_id, "as_of": at, "items": [
+    return {"instrument_id": instrument_id, "as_of": at,
+            "instrument_identity": {
+                "instrument_id": instrument_id, "provider": identity.provider,
+                "symbol": identity.symbol, "mic": identity.mic,
+                "currency": identity.currency, "valid_from": identity.valid_from,
+                "valid_to": identity.valid_to,
+            },
+            "items": [
         {"date": r.session_date, "open": r.open, "high": r.high, "low": r.low,
          "close": r.close, "volume": r.volume, "currency": r.currency,
          "provider": r.provider, "revision": r.revision, "published_at": r.published_at,
-         "first_available_at": r.first_available_at} for r in rows]}
+         "first_available_at": r.first_available_at,
+         "quality_status": r.quality_status} for r in rows]}
 
 @app.get("/v1/fx")
 def fx(base: str, quote: str, date: date, as_of: datetime, db: Session = Depends(session)):

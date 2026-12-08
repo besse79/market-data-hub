@@ -4,7 +4,7 @@ from uuid import UUID
 from fastapi import HTTPException
 from fastapi.encoders import jsonable_encoder
 from fastapi.testclient import TestClient
-from app.main import app, calendar_sessions, observed_bars, session
+from app.main import app, bars, calendar_sessions, observed_bars, session
 
 client = TestClient(app)
 
@@ -106,3 +106,37 @@ def test_observed_bars_reject_ambiguous_active_identity():
         assert exc.status_code == 409
     else:
         raise AssertionError("ambiguous active identity must fail closed")
+
+def test_qualified_bars_return_the_same_point_in_time_identity():
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    instrument_id = UUID("00000000-0000-4000-8000-000000000808")
+    session_day = now.date() - timedelta(days=2)
+    published = now - timedelta(minutes=5)
+    available = published + timedelta(minutes=1)
+    identity = SimpleNamespace(
+        instrument_id=instrument_id, provider="yahoo", symbol="FIXTURE",
+        mic="XNAS", currency="USD", valid_from=now-timedelta(days=30), valid_to=None)
+    bar = SimpleNamespace(
+        instrument_id=instrument_id, session_date=session_day,
+        open=10, high=11, low=9, close=10.5, volume=1234,
+        currency="USD", provider="yahoo", revision=9,
+        published_at=published, first_available_at=available, quality_status="valid")
+
+    class ScalarRows(list):
+        def all(self):
+            return self
+
+    class FakeDB:
+        calls = 0
+        def scalars(self, _statement):
+            self.calls += 1
+            return ScalarRows([identity] if self.calls == 1 else [bar])
+
+    body = jsonable_encoder(bars(instrument_id, session_day, session_day, now,
+                                 provider="yahoo", limit=500, db=FakeDB()))
+    assert body["as_of"] == now.isoformat()
+    assert body["instrument_identity"] == {
+        "instrument_id": str(instrument_id), "provider": "yahoo", "symbol": "FIXTURE",
+        "mic": "XNAS", "currency": "USD",
+        "valid_from": identity.valid_from.isoformat(), "valid_to": None}
+    assert body["items"][0]["quality_status"] == "valid"

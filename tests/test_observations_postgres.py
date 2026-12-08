@@ -7,7 +7,7 @@ import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session
 
-from app.main import observed_bars
+from app.main import bars, observed_bars
 from app.models import Bar, Identifier, Instrument
 
 
@@ -54,6 +54,20 @@ def test_observation_contract_selects_yahoo_revision_and_preserves_provenance():
                 assert row["first_available_at"] == available
                 assert row["observed_at"] == available
                 assert row["quality_status"] == "staged_unverified"
+
+                db.add(Bar(instrument_id=instrument_id, session_date=day,
+                           provider="yahoo", revision=3, currency="USD",
+                           open=10, high=11, low=9, close=10.75, volume=200,
+                           published_at=published, first_available_at=available,
+                           ingested_at=available, quality_status="valid"))
+                db.flush()
+                certified = bars(instrument_id, day, day, now,
+                                 provider="yahoo", limit=500, db=db)
+                assert certified["instrument_identity"]["symbol"] == "MKDTEST"
+                assert certified["instrument_identity"]["valid_to"] is None
+                assert len(certified["items"]) == 1
+                assert certified["items"][0]["revision"] == 3
+                assert certified["items"][0]["quality_status"] == "valid"
             finally:
                 db.rollback()
     finally:

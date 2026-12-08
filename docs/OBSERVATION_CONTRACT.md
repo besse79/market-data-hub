@@ -7,7 +7,7 @@ returns observable Yahoo EOD rows for research. The route requires a unique Yaho
 
 The response retains `point_in_time_verified=false` and `paper_eligible=false`. It does not certify or change the source row. `instrument_identity` contains the exact identifier valid at the cutoff: instrument UUID, provider, source symbol, MIC, currency, and validity interval. Every item includes provider, revision, `published_at`, `first_available_at`, `ingested_at`, and `quality_status`; `observed_at` remains an alias of `first_available_at` for existing consumers. The caller must preserve these fields and must not infer a missing `source_version`.
 
-`GET /v1/bars` remains the certified-data route and returns only `quality_status=valid`. Observed/staged results cannot make that route eligible.
+`GET /v1/bars` remains the certified-data route and returns only `quality_status=valid`. It also returns the unique provider identity and validity interval at `as_of`. Observed/staged results cannot make that route eligible.
 
 ## Exchange calendar
 
