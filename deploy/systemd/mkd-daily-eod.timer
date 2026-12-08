@@ -1,8 +1,8 @@
 [Unit]
-Description=Schedule MKD daily collection after US market close
+Description=Schedule MKD daily collection after Yahoo EOD candles have had time to settle
 
 [Timer]
-OnCalendar=Tue..Sat *-*-* 00:30:00 Europe/Paris
+OnCalendar=Tue..Sat *-*-* 13:00:00 UTC
 Persistent=true
 Unit=mkd-daily-eod.service
 
