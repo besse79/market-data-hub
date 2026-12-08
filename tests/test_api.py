@@ -1,6 +1,10 @@
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from types import SimpleNamespace
+from uuid import UUID
+from fastapi import HTTPException
+from fastapi.encoders import jsonable_encoder
 from fastapi.testclient import TestClient
-from app.main import app
+from app.main import app, calendar_sessions, observed_bars, session
 
 client = TestClient(app)
 
@@ -24,3 +28,81 @@ def test_observations_reject_same_day_and_future_cutoff():
     assert client.get("/v1/observations/bars", params=params).status_code == 422
     params["as_of"] = (now + timedelta(days=2)).isoformat()
     assert client.get("/v1/observations/bars", params=params).status_code == 422
+
+def test_exchange_calendar_endpoint_returns_sessions_and_rejects_unknown_mic():
+    body = calendar_sessions("XNYS", date(2026, 11, 26), date(2026, 11, 30))
+    assert body["mic"] == "XNYS"
+    assert body["calendar_source"] == "exchange_calendars"
+    assert body["calendar_version"]
+    assert [row["date"] for row in body["items"]] == [date(2026, 11, 27)]
+    assert body["items"][0]["opens_at"].endswith("+00:00")
+    assert body["items"][0]["closes_at"].endswith("+00:00")
+    try:
+        calendar_sessions("ZZZZ", date(2026, 11, 26), date(2026, 11, 30))
+    except HTTPException as exc:
+        assert exc.status_code == 422
+    else:
+        raise AssertionError("unknown MIC must fail closed")
+
+def test_observed_bars_return_exact_staged_provenance_and_identity():
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    instrument_id = UUID("00000000-0000-4000-8000-000000000806")
+    session_day = now.date() - timedelta(days=2)
+    published = datetime.combine(session_day + timedelta(days=1), datetime.min.time(), timezone.utc)
+    available = published + timedelta(minutes=5)
+    identity = SimpleNamespace(
+        instrument_id=instrument_id, provider="yahoo", symbol="FIXTURE",
+        mic="XNAS", currency="USD", valid_from=now - timedelta(days=30), valid_to=None)
+    bar = SimpleNamespace(
+        instrument_id=instrument_id, session_date=session_day,
+        open=10, high=11, low=9, close=10.5, volume=1234,
+        currency="USD", provider="yahoo", revision=7,
+        published_at=published, first_available_at=available,
+        ingested_at=available + timedelta(seconds=1), quality_status="staged_unverified")
+
+    class ScalarRows(list):
+        def all(self):
+            return self
+
+    class FakeDB:
+        calls = 0
+        def scalars(self, _statement):
+            self.calls += 1
+            return ScalarRows([identity] if self.calls == 1 else [bar])
+
+    db = FakeDB()
+    body = jsonable_encoder(observed_bars(
+        instrument_id, session_day, session_day, now, limit=500, db=db))
+    assert body["paper_eligible"] is False
+    assert body["point_in_time_verified"] is False
+    assert body["instrument_identity"] == {
+        "instrument_id": str(instrument_id), "provider": "yahoo", "symbol": "FIXTURE",
+        "mic": "XNAS", "currency": "USD",
+        "valid_from": identity.valid_from.isoformat(), "valid_to": None}
+    item = body["items"][0]
+    assert item["provider"] == "yahoo"
+    assert item["revision"] == 7
+    assert item["published_at"] == published.isoformat()
+    assert item["first_available_at"] == available.isoformat()
+    assert item["observed_at"] == item["first_available_at"]
+    assert item["ingested_at"] == bar.ingested_at.isoformat()
+    assert item["quality_status"] == "staged_unverified"
+
+def test_observed_bars_reject_ambiguous_active_identity():
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    instrument_id = UUID("00000000-0000-4000-8000-000000000807")
+    identity = SimpleNamespace(
+        instrument_id=instrument_id, provider="yahoo", symbol="FIXTURE",
+        mic="XNAS", currency="USD", valid_from=now - timedelta(days=30), valid_to=None)
+
+    class FakeDB:
+        def scalars(self, _statement):
+            return [identity, identity]
+
+    try:
+        observed_bars(instrument_id, now.date()-timedelta(days=2),
+                      now.date()-timedelta(days=2), now, limit=500, db=FakeDB())
+    except HTTPException as exc:
+        assert exc.status_code == 409
+    else:
+        raise AssertionError("ambiguous active identity must fail closed")
