@@ -28,10 +28,12 @@ def test_observation_contract_selects_yahoo_revision_and_preserves_provenance():
             try:
                 db.add(Instrument(id=instrument_id, name="Provenance test only",
                                   asset_type="equity", status="active"))
+                db.flush()
                 identity = Identifier(instrument_id=instrument_id, provider="yahoo",
                                       symbol="MKDTEST", mic="XNAS", currency="USD",
                                       valid_from=now-timedelta(days=30), valid_to=None)
                 db.add(identity)
+                db.flush()
                 for provider, revision, close in (("yahoo", 1, 10),
                                                   ("yahoo", 2, 10.5),
                                                   ("fixture-provider", 99, 99)):
