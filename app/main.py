@@ -1,10 +1,12 @@
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
+from importlib.metadata import PackageNotFoundError, version
 from uuid import UUID
 from fastapi import Depends, FastAPI, HTTPException, Query
 from sqlalchemy import select, func, and_
 from sqlalchemy.orm import Session
 from app.db import SessionLocal
 from app.models import Bar, FxRate, Identifier, Instrument
+from app.market_calendar import calendar_for_mic, UnsupportedMarketCalendar
 
 app = FastAPI(title="MarketDataHub", version="0.1.0")
 
@@ -22,6 +24,30 @@ def cutoff(as_of: datetime) -> datetime:
 @app.get("/health/live")
 def live():
     return {"status": "ok"}
+
+@app.get("/v1/calendars/sessions")
+def calendar_sessions(mic: str, start: date, end_exclusive: date):
+    """Return exchange-calendar sessions for a MIC; this is not a quote source."""
+    normalized = mic.strip().upper()
+    if not normalized or end_exclusive <= start:
+        raise HTTPException(422, "invalid market calendar range")
+    try:
+        calendar = calendar_for_mic(normalized)
+        labels = calendar.sessions_in_range(start, end_exclusive - timedelta(days=1))
+        package_version = version("exchange-calendars")
+    except (UnsupportedMarketCalendar, ValueError, PackageNotFoundError) as exc:
+        raise HTTPException(422, "unsupported market calendar") from exc
+    if len(labels) > 1000:
+        raise HTTPException(422, "calendar result exceeds limit; narrow date range")
+    items = []
+    for label in labels:
+        session_day = label.date()
+        opens = calendar.session_open(label).isoformat()
+        closes = calendar.session_close(label).isoformat()
+        items.append({"date": session_day, "opens_at": opens, "closes_at": closes})
+    return {"mic": normalized, "calendar": calendar.name,
+            "calendar_source": "exchange_calendars", "calendar_version": package_version,
+            "start": start, "end_exclusive": end_exclusive, "items": items}
 
 @app.get("/v1/instruments")
 def instruments(symbol: str, mic: str, as_of: datetime, db: Session = Depends(session)):
@@ -44,8 +70,17 @@ def bars(instrument_id: UUID, start: date, end: date, as_of: datetime,
     at = cutoff(as_of)
     if end < start or end > at.date():
         raise HTTPException(422, "invalid date range")
-    if provider is None:
+    if not provider or not provider.strip():
         raise HTTPException(422, "provider required to prevent ambiguous multi-source bars")
+    identities = list(db.scalars(select(Identifier).where(
+        Identifier.instrument_id == instrument_id, Identifier.provider == provider,
+        Identifier.currency.in_(("EUR", "USD")), Identifier.valid_from <= at,
+        (Identifier.valid_to.is_(None) | (Identifier.valid_to > at))).limit(2)))
+    if not identities:
+        raise HTTPException(404, "no active EUR/USD provider identifier")
+    if len(identities) != 1:
+        raise HTTPException(409, "ambiguous active EUR/USD provider identifier")
+    identity = identities[0]
     latest = select(Bar.instrument_id, Bar.session_date, Bar.provider, func.max(Bar.revision).label("revision")).where(
         Bar.published_at <= at, Bar.first_available_at <= at
     ).group_by(Bar.instrument_id, Bar.session_date, Bar.provider).subquery()
@@ -54,17 +89,26 @@ def bars(instrument_id: UUID, start: date, end: date, as_of: datetime,
         Bar.provider == latest.c.provider, Bar.revision == latest.c.revision
     )).where(
         Bar.instrument_id == instrument_id, Bar.provider == provider, Bar.session_date >= start, Bar.session_date <= end,
+        Bar.currency == identity.currency,
         Bar.published_at <= at, Bar.first_available_at <= at, Bar.quality_status == "valid"
     ).order_by(Bar.session_date, Bar.provider, Bar.revision.desc()).limit(limit + 1)).all()
     if not rows:
         raise HTTPException(404, "no certified bars at as_of")
     if len(rows) > limit:
         raise HTTPException(422, "result exceeds limit; narrow date range")
-    return {"instrument_id": instrument_id, "as_of": at, "items": [
+    return {"instrument_id": instrument_id, "as_of": at,
+            "instrument_identity": {
+                "instrument_id": instrument_id, "provider": identity.provider,
+                "symbol": identity.symbol, "mic": identity.mic,
+                "currency": identity.currency, "valid_from": identity.valid_from,
+                "valid_to": identity.valid_to,
+            },
+            "items": [
         {"date": r.session_date, "open": r.open, "high": r.high, "low": r.low,
          "close": r.close, "volume": r.volume, "currency": r.currency,
          "provider": r.provider, "revision": r.revision, "published_at": r.published_at,
-         "first_available_at": r.first_available_at} for r in rows]}
+         "first_available_at": r.first_available_at,
+         "quality_status": r.quality_status} for r in rows]}
 
 @app.get("/v1/fx")
 def fx(base: str, quote: str, date: date, as_of: datetime, db: Session = Depends(session)):
@@ -133,22 +177,29 @@ def legacy_resolve(symbol: str, db: Session = Depends(session)):
 @app.get("/v1/observations/bars")
 def observed_bars(instrument_id: UUID, start: date, end: date, as_of: datetime,
                   limit: int = Query(500, ge=1, le=1000), db: Session = Depends(session)):
-    """Observed Yahoo data for current research, not certified historical PIT."""
+    """Observed Yahoo data with factual provenance, not certified historical PIT."""
     at = cutoff(as_of)
     if end < start or end >= at.date():
         raise HTTPException(422, "only completed prior UTC dates allowed")
-    active = db.scalar(select(Identifier.id).where(
+    active = list(db.scalars(select(Identifier).where(
         Identifier.instrument_id == instrument_id, Identifier.provider == "yahoo",
         Identifier.currency.in_(("EUR", "USD")), Identifier.valid_from <= at,
-        (Identifier.valid_to.is_(None) | (Identifier.valid_to > at))).limit(1))
-    if active is None:
+        (Identifier.valid_to.is_(None) | (Identifier.valid_to > at))).limit(2)))
+    if not active:
         raise HTTPException(404, "no active EUR/USD Yahoo identifier")
-    latest = select(Bar.session_date, func.max(Bar.revision).label("revision")).where(
+    if len(active) != 1:
+        raise HTTPException(409, "ambiguous active EUR/USD Yahoo identifier")
+    identity = active[0]
+    latest = select(Bar.session_date, Bar.provider,
+                    func.max(Bar.revision).label("revision")).where(
         Bar.instrument_id == instrument_id, Bar.provider == "yahoo",
-        Bar.session_date.between(start, end), Bar.ingested_at <= at
-    ).group_by(Bar.session_date).subquery()
+        Bar.session_date.between(start, end), Bar.ingested_at <= at,
+        Bar.published_at <= at, Bar.first_available_at <= at
+    ).group_by(Bar.session_date, Bar.provider).subquery()
     rows = db.scalars(select(Bar).join(latest, and_(
-        Bar.session_date == latest.c.session_date, Bar.revision == latest.c.revision
+        Bar.session_date == latest.c.session_date,
+        Bar.revision == latest.c.revision,
+        Bar.provider == latest.c.provider,
     )).where(Bar.instrument_id == instrument_id, Bar.provider == "yahoo",
         Bar.quality_status == "staged_unverified", Bar.currency.in_(("EUR", "USD")),
         Bar.first_available_at <= at, Bar.published_at <= Bar.first_available_at,
@@ -160,8 +211,18 @@ def observed_bars(instrument_id: UUID, start: date, end: date, as_of: datetime,
     if len(rows) > limit:
         raise HTTPException(422, "result exceeds limit")
     return {"instrument_id": instrument_id, "as_of": at,
+            "instrument_identity": {
+                "instrument_id": instrument_id, "provider": identity.provider,
+                "symbol": identity.symbol, "mic": identity.mic,
+                "currency": identity.currency, "valid_from": identity.valid_from,
+                "valid_to": identity.valid_to,
+            },
             "point_in_time_verified": False, "paper_eligible": False,
             "items": [{"date": r.session_date, "open": r.open, "high": r.high,
                        "low": r.low, "close": r.close, "volume": r.volume,
-                       "currency": r.currency, "observed_at": r.first_available_at,
+                       "currency": r.currency, "provider": r.provider,
+                       "revision": r.revision, "published_at": r.published_at,
+                       "first_available_at": r.first_available_at,
+                       "ingested_at": r.ingested_at,
+                       "observed_at": r.first_available_at,
                        "quality_status": r.quality_status} for r in rows]}
