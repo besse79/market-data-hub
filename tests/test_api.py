@@ -4,12 +4,71 @@ from uuid import UUID
 from fastapi import HTTPException
 from fastapi.encoders import jsonable_encoder
 from fastapi.testclient import TestClient
-from app.main import app, bars, calendar_sessions, observed_bars, session
+from app.main import app, bars, calendar_sessions, current_equity_universe, observed_bars, session
 
 client = TestClient(app)
 
 def test_liveness():
     assert client.get("/health/live").json() == {"status": "ok"}
+
+def test_current_equity_universe_is_paginated_and_identity_only():
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    instrument_id = UUID("00000000-0000-4000-8000-000000000900")
+    instrument = SimpleNamespace(id=instrument_id, name="Fixture Corp",
+                                 asset_type="equity", status="active")
+    identifier = SimpleNamespace(instrument_id=instrument_id, provider="yahoo",
+                                 symbol="FIX", mic="XNAS", currency="USD",
+                                 valid_from=now-timedelta(days=30), valid_to=None)
+    second_instrument = SimpleNamespace(
+        id=UUID("00000000-0000-4000-8000-000000000901"), name="Second Corp",
+        asset_type="equity", status="active")
+    second_identifier = SimpleNamespace(
+        instrument_id=second_instrument.id, provider="yahoo", symbol="FIX2",
+        mic="XNAS", currency="USD", valid_from=now-timedelta(days=30), valid_to=None)
+
+    class FakeRows(list):
+        def all(self):
+            return self
+
+    class FakeDB:
+        statement = None
+        def execute(self, statement):
+            self.statement = statement
+            return FakeRows([(instrument, identifier),
+                             (second_instrument, second_identifier)])
+
+    db = FakeDB()
+    body = jsonable_encoder(current_equity_universe(now, offset=0, limit=1, db=db))
+    assert body["identity_only"] is True
+    assert body["paper_eligible"] is False
+    assert body["next_offset"] == 1
+    assert body["items"] == [{
+        "instrument_id": str(instrument_id), "name": "Fixture Corp",
+        "asset_type": "equity", "status": "active", "provider": "yahoo",
+        "symbol": "FIX", "mic": "XNAS", "currency": "USD",
+        "valid_from": identifier.valid_from.isoformat(), "valid_to": None,
+    }]
+    sql = str(db.statement.compile(compile_kwargs={"literal_binds": True}))
+    assert "instruments.status = 'active'" in sql
+    assert "instruments.asset_type = 'equity'" in sql
+    assert "instrument_identifiers.currency IN ('EUR', 'USD')" in sql
+    assert "LIMIT 2" in sql
+
+def test_current_equity_universe_future_cutoff_does_not_query_database():
+    future = datetime.now(timezone.utc) + timedelta(days=1)
+    class FakeDB:
+        calls = 0
+        def execute(self, _statement):
+            self.calls += 1
+            raise AssertionError("future cutoff must fail before database query")
+    db = FakeDB()
+    try:
+        current_equity_universe(future, db=db)
+    except HTTPException as exc:
+        assert exc.status_code == 422
+    else:
+        raise AssertionError("future universe cutoff must be rejected")
+    assert db.calls == 0
 
 def test_future_cutoff_rejected_without_db():
     future = (datetime.now(timezone.utc) + timedelta(days=2)).isoformat()
