@@ -19,6 +19,12 @@ def test_current_equity_universe_is_paginated_and_identity_only():
     identifier = SimpleNamespace(instrument_id=instrument_id, provider="yahoo",
                                  symbol="FIX", mic="XNAS", currency="USD",
                                  valid_from=now-timedelta(days=30), valid_to=None)
+    second_instrument = SimpleNamespace(
+        id=UUID("00000000-0000-4000-8000-000000000901"), name="Second Corp",
+        asset_type="equity", status="active")
+    second_identifier = SimpleNamespace(
+        instrument_id=second_instrument.id, provider="yahoo", symbol="FIX2",
+        mic="XNAS", currency="USD", valid_from=now-timedelta(days=30), valid_to=None)
 
     class FakeRows(list):
         def all(self):
@@ -28,13 +34,14 @@ def test_current_equity_universe_is_paginated_and_identity_only():
         statement = None
         def execute(self, statement):
             self.statement = statement
-            return FakeRows([(instrument, identifier)])
+            return FakeRows([(instrument, identifier),
+                             (second_instrument, second_identifier)])
 
     db = FakeDB()
     body = jsonable_encoder(current_equity_universe(now, offset=0, limit=1, db=db))
     assert body["identity_only"] is True
     assert body["paper_eligible"] is False
-    assert body["next_offset"] is None
+    assert body["next_offset"] == 1
     assert body["items"] == [{
         "instrument_id": str(instrument_id), "name": "Fixture Corp",
         "asset_type": "equity", "status": "active", "provider": "yahoo",
