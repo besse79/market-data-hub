@@ -64,6 +64,51 @@ def instruments(symbol: str, mic: str, as_of: datetime, db: Session = Depends(se
     inst, ident = rows[0]
     return {"instrument_id": inst.id, "name": inst.name, "symbol": ident.symbol, "mic": ident.mic, "currency": ident.currency}
 
+@app.get("/v1/universe")
+def current_equity_universe(as_of: datetime,
+                            offset: int = Query(0, ge=0),
+                            limit: int = Query(500, ge=1, le=1000),
+                            db: Session = Depends(session)):
+    """List current active EUR/USD equity identities; this is identity metadata only."""
+    at = cutoff(as_of)
+    statement = (select(Instrument, Identifier)
+        .join(Identifier)
+        .where(
+            Instrument.status == "active",
+            Instrument.asset_type == "equity",
+            Identifier.currency.in_(("EUR", "USD")),
+            Identifier.valid_from <= at,
+            (Identifier.valid_to.is_(None) | (Identifier.valid_to > at)),
+        )
+        .order_by(Identifier.mic, Identifier.symbol, Identifier.provider,
+                  Instrument.id, Identifier.valid_from)
+        .offset(offset)
+        .limit(limit + 1))
+    rows = db.execute(statement).all()
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+    return {
+        "as_of": at,
+        "identity_only": True,
+        "paper_eligible": False,
+        "items": [
+            {
+                "instrument_id": instrument.id,
+                "name": instrument.name,
+                "asset_type": instrument.asset_type,
+                "status": instrument.status,
+                "provider": identifier.provider,
+                "symbol": identifier.symbol,
+                "mic": identifier.mic,
+                "currency": identifier.currency,
+                "valid_from": identifier.valid_from,
+                "valid_to": identifier.valid_to,
+            }
+            for instrument, identifier in rows
+        ],
+        "next_offset": offset + limit if has_more else None,
+    }
+
 @app.get("/v1/bars")
 def bars(instrument_id: UUID, start: date, end: date, as_of: datetime,
          limit: int = Query(500, ge=1, le=1000), provider: str | None = None, db: Session = Depends(session)):
