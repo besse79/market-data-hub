@@ -69,13 +69,13 @@ def current_equity_universe(as_of: datetime,
                             offset: int = Query(0, ge=0),
                             limit: int = Query(500, ge=1, le=1000),
                             db: Session = Depends(session)):
-    """List current active EUR/USD equity identities; this is identity metadata only."""
+    """List current active EUR/USD equity/stock identities; metadata only."""
     at = cutoff(as_of)
     statement = (select(Instrument, Identifier)
         .join(Identifier)
         .where(
             Instrument.status == "active",
-            Instrument.asset_type == "equity",
+            Instrument.asset_type.in_(("equity", "stock")),
             Identifier.currency.in_(("EUR", "USD")),
             Identifier.valid_from <= at,
             (Identifier.valid_to.is_(None) | (Identifier.valid_to > at)),

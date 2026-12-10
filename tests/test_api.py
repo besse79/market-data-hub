@@ -21,7 +21,7 @@ def test_current_equity_universe_is_paginated_and_identity_only():
                                  valid_from=now-timedelta(days=30), valid_to=None)
     second_instrument = SimpleNamespace(
         id=UUID("00000000-0000-4000-8000-000000000901"), name="Second Corp",
-        asset_type="equity", status="active")
+        asset_type="stock", status="active")
     second_identifier = SimpleNamespace(
         instrument_id=second_instrument.id, provider="yahoo", symbol="FIX2",
         mic="XNAS", currency="USD", valid_from=now-timedelta(days=30), valid_to=None)
@@ -32,10 +32,11 @@ def test_current_equity_universe_is_paginated_and_identity_only():
 
     class FakeDB:
         statement = None
+        rows = [(instrument, identifier),
+                (second_instrument, second_identifier)]
         def execute(self, statement):
             self.statement = statement
-            return FakeRows([(instrument, identifier),
-                             (second_instrument, second_identifier)])
+            return FakeRows(self.rows)
 
     db = FakeDB()
     body = jsonable_encoder(current_equity_universe(now, offset=0, limit=1, db=db))
@@ -48,9 +49,13 @@ def test_current_equity_universe_is_paginated_and_identity_only():
         "symbol": "FIX", "mic": "XNAS", "currency": "USD",
         "valid_from": identifier.valid_from.isoformat(), "valid_to": None,
     }]
+    db.rows = [(second_instrument, second_identifier)]
+    stock_body = jsonable_encoder(current_equity_universe(now, offset=0, limit=1, db=db))
+    assert stock_body["items"][0]["asset_type"] == "stock"
+    assert stock_body["items"][0]["symbol"] == "FIX2"
     sql = str(db.statement.compile(compile_kwargs={"literal_binds": True}))
     assert "instruments.status = 'active'" in sql
-    assert "instruments.asset_type = 'equity'" in sql
+    assert "instruments.asset_type IN ('equity', 'stock')" in sql
     assert "instrument_identifiers.currency IN ('EUR', 'USD')" in sql
     assert "LIMIT 2" in sql
 
