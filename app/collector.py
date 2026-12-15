@@ -17,7 +17,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 from app.db import SessionLocal
 from app.models import Identifier
-from app.ingestion import import_bar
+from app.ingestion import IngestionClockRewind, import_bar
 from app.market_calendar import expected_sessions
 from app.providers.yahoo import yahoo_daily_record
 
@@ -43,6 +43,9 @@ class IncompleteYahooHistory(ValueError):
 
 
 def retryable_error(exc, end, *, mic=None, start=None):
+    # Roll back the entire instrument and fetch once more with a fresh UTC reading.
+    if isinstance(exc, IngestionClockRewind):
+        return True
     if isinstance(exc, (IncompleteYahooCandle, IncompleteYahooHistory)):
         if mic is None or start is None:
             return False
