@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 import logging
+import time
 from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -78,6 +79,23 @@ def normalize_bar(raw: dict, *, validation_time: datetime | None = None) -> Dail
     return DailyBar(instrument_id, session_date, provider, currency,
                     open_, high, low, close, volume, published_at, first_available_at)
 
+class IngestionClockRewind(InvalidMarketData):
+    """An observed bar cannot yet be persisted by this host clock."""
+
+
+def _ingestion_time(first_available_at: datetime) -> datetime:
+    """Wait briefly for a rewound UTC clock. Never synthesize a timestamp."""
+    deadline = time.monotonic() + 2.0
+    while True:
+        actual = datetime.now(timezone.utc)
+        if actual >= first_available_at:
+            return actual
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise IngestionClockRewind("ingestion clock still precedes first availability")
+        time.sleep(min(remaining, 0.1, (first_available_at - actual).total_seconds()))
+
+
 def import_bar(db: Session, raw: dict, *, dry_run: bool = False,
                validation_time: datetime | None = None) -> str:
     """Import one EOD bar, preserving revisions; caller owns transaction.
@@ -106,7 +124,7 @@ def import_bar(db: Session, raw: dict, *, dry_run: bool = False,
         provider=b.provider, revision=rows[0].revision + 1 if rows else 1,
         currency=b.currency, open=b.open, high=b.high, low=b.low,
         close=b.close, volume=b.volume, published_at=b.published_at,
-        first_available_at=b.first_available_at, ingested_at=datetime.now(timezone.utc),
+        first_available_at=b.first_available_at, ingested_at=_ingestion_time(b.first_available_at),
         quality_status="staged_unverified" if b.provider == "yahoo" else "valid",
     ))
     db.flush()
