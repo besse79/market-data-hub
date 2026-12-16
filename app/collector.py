@@ -156,12 +156,12 @@ def collect_one(db: Session, *, instrument_id, symbol: str, mic: str, currency: 
         stats[import_bar(db, raw, dry_run=dry_run, validation_time=observed_at)] += 1
     return stats
 
-def collect_checkpoint(db, ident, *, start, end, dry_run, retry_delay):
+def collect_checkpoint(db, ident, *, start, end, dry_run, retry_delay, attempts=2):
     identity = {"instrument_id": str(ident.instrument_id), "symbol": ident.symbol,
                 "currency": ident.currency, "mic": ident.mic}
     mic = ident.mic
     failures = []
-    for attempt in (1, 2):
+    for attempt in range(1, attempts + 1):
         try:
             stats = collect_one(db, **identity, start=start, end=end, dry_run=dry_run)
             if dry_run:
@@ -175,7 +175,7 @@ def collect_checkpoint(db, ident, *, start, end, dry_run, retry_delay):
         except Exception as exc:
             db.rollback()
             temporary = retryable_error(exc, end, mic=mic, start=start)
-            retry = temporary and attempt == 1
+            retry = temporary and attempt < attempts
             failure = {**identity, "mic": mic, "attempt": attempt, "temporary": temporary,
                        "type": type(exc).__name__, "message": str(exc)[:500]}
             failures.append(failure)

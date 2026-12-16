@@ -33,3 +33,31 @@ def test_invalid_parameters(kwargs):
     args.update(kwargs)
     with pytest.raises(ValueError):
         collect_all(**args)
+
+
+@pytest.mark.parametrize("temporary,dry,number,ok", [
+    (True, False, 1, True), (True, False, 1, False), (False, False, 1, False),
+    (True, True, 1, False), (True, False, 9, False)])
+def test_partial_recovery(monkeypatch, temporary, dry, number, ok):
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    calls = []
+    def collect(**kwargs):
+        rows = [("DONE", {"created": 1})]
+        for i in range(number):
+            errors = [dict(symbol=str(i), instrument_id=str(i), mic="XPAR", currency="EUR",
+                           temporary=temporary, attempt=n) for n in (1, 2)]
+            rows.append((str(i), {"error": True, "attempt_errors": errors}))
+        return rows
+    def retry(error, **params):
+        calls.append(error["symbol"])
+        assert params["start"] == START and params["end"] == END
+        return {"unchanged": 5} if ok else {"error": True, "attempt_errors": [error]}
+    report = collect_all(start=START, end=END, count=number+1, collect=collect,
+                         recover=retry, dry_run=dry)
+    assert report["success"] is ok
+    assert report["processed"] == number+1
+    assert calls == (["0"] if temporary and not dry and number == 1 else [])
+    assert len(report["partial_recovery"]) == len(calls)
+    assert report["recovered_on_retry"] == (["0"] if ok else [])
+    if calls and not ok:
+        assert [x["attempt"] for x in report["errors"]] == [1, 2, 3]
