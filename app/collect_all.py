@@ -78,9 +78,15 @@ def collect_all(*, start: date, end: date, batch_size: int = 100,
         results.extend(batch)
     trace = [] if dry_run else recover_partial(results, start=start, end=end, delay=delay, recover=recover)
     failed = [symbol for symbol, stats in results if "error" in stats]
-    errors = [failure for _, stats in results for failure in stats.get("attempt_errors", ())]
+    # Downstream consumers require zero unresolved errors. Preserve every failed
+    # attempt and the matching committed checkpoint separately for audit.
+    errors = [failure for _, stats in results if "error" in stats
+              for failure in stats.get("attempt_errors", ())]
+    receipts = [{"symbol": symbol, "attempt_errors": stats["attempt_errors"],
+                 "counts": {key: stats[key] for key in ("created", "revised", "unchanged")}}
+                for symbol, stats in results if "error" not in stats and stats.get("attempt_errors")]
     recovered = [symbol for symbol, stats in results if "error" not in stats and stats.get("attempt_errors")]
-    return {"partial_recovery": trace, "errors": errors, "recovered_on_retry": recovered, "expected": count, "processed": len(results),
+    return {"recovery_receipts": receipts, "partial_recovery": trace, "errors": errors, "recovered_on_retry": recovered, "expected": count, "processed": len(results),
             "failed": failed, "success": not failed, "dry_run": dry_run,
             "start": start.isoformat(), "end_exclusive": end.isoformat()}
 
