@@ -119,3 +119,38 @@ def test_yahoo_subscale_float_reimport_is_unchanged_at_numeric_storage_scale(db)
     saved = db.scalars(select(Bar).where(Bar.instrument_id == i)).all()
     assert len(saved) == 1
     assert str(saved[0].open) == "122.19000244"
+
+
+def test_partial_checkpoint(db, monkeypatch):
+    from app import collector
+    from types import SimpleNamespace
+    from datetime import date
+    import pandas as pd
+    import yfinance
+    i = uuid4()
+    db.add(Instrument(id=i, name="Partial fixture", asset_type="equity", status="active"))
+    db.flush()
+    ident = SimpleNamespace(instrument_id=i, symbol="TEST", currency="USD", mic="XNYS")
+    frame = pd.DataFrame([[10,12,9,11,100],[10,12,9,None,100],[10,12,9,11,100]],
+                         columns=["Open","High","Low","Close","Volume"],
+                         index=pd.to_datetime(["2026-12-01","2026-12-02","2026-12-04"]))
+    monkeypatch.setattr(yfinance.Ticker, "history", lambda *a, **k: frame)
+    def run(dry=False):
+        return collector.collect_checkpoint(db, ident, start=date(2026,12,1),
+            end=date(2026,12,7), dry_run=dry, retry_delay=0)
+    def bars():
+        return db.scalars(select(Bar).where(Bar.instrument_id == i)).all()
+    db.commit()
+    assert run(True)["error"] and not bars()
+    for key in ("created", "unchanged"):
+        result = run()
+        assert result["error"]
+        failure, = result["attempt_errors"]
+        assert failure["missing_sessions"] == ["2026-12-02","2026-12-03"]
+        assert failure["saved"][key] == 2
+        assert len(bars()) == 2
+        assert all(b.revision == 1 and b.provider == "yahoo" and b.first_available_at
+                   and b.quality_status == "staged_unverified" for b in bars())
+    frame.index = pd.to_datetime(["2026-12-01","2026-12-01","2026-12-04"])
+    assert "duplicate" in run()["attempt_errors"][0]["message"]
+    assert len(bars()) == 2

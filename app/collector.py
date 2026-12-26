@@ -71,7 +71,7 @@ def retryable_error(exc, end, *, mic=None, start=None):
     return isinstance(exc, (TimeoutError, ConnectionError))
 
 
-def fetch_yahoo(symbol: str, start: date, end: date):
+def fetch_yahoo(symbol: str, start: date, end: date, *, partial=False):
     """Fetch unadjusted daily OHLCV. end is exclusive; caller checks freshness."""
     import yfinance as yf
     frame = yf.Ticker(symbol).history(
@@ -87,6 +87,9 @@ def fetch_yahoo(symbol: str, start: date, end: date):
     result = []
     for idx, row in frame.iterrows():
         if row[list(required)].isna().any():
+            if partial:
+                result.append((idx.date(), None))
+                continue
             raise IncompleteYahooCandle(symbol, idx.date())
         result.append((idx.date(), row))
     return result
@@ -102,7 +105,7 @@ def yahoo_volume(value):
 
 
 def collect_one(db: Session, *, instrument_id, symbol: str, mic: str, currency: str,
-                start: date, end: date, dry_run=False, fetch=fetch_yahoo):
+                start: date, end: date, dry_run=False, fetch=fetch_yahoo, partial=False):
     if currency not in ("EUR", "USD"):
         raise ValueError("Trading Factory requires EUR/USD")
     if end <= start:
@@ -117,6 +120,9 @@ def collect_one(db: Session, *, instrument_id, symbol: str, mic: str, currency: 
                  symbol, mic, start, end)
         return stats
     operation_started_ns = time.monotonic_ns()
+    if partial and fetch is fetch_yahoo:
+        from functools import partial as bind
+        fetch = bind(fetch, partial=True)
     rows = list(fetch(symbol, start, end))
     observed_at = datetime.now(timezone.utc)
     seen_dates = set()
@@ -132,11 +138,13 @@ def collect_one(db: Session, *, instrument_id, symbol: str, mic: str, currency: 
             f"Yahoo returned non-session dates for {symbol} {mic}: "
             f"{[d.isoformat() for d in non_sessions]}"
         )
-    missing_sessions = sorted(set(expected) - seen_dates)
-    if missing_sessions:
-        raise IncompleteYahooHistory(symbol, mic, expected, seen_dates)
-    if not rows:
-        raise IncompleteYahooHistory(symbol, mic, expected, seen_dates)
+    rows = [(day, row) for day, row in rows if row is not None]
+    received = {day for day, _ in rows}
+    if set(expected) - received:
+        gap = IncompleteYahooHistory(symbol, mic, expected, received)
+        if not partial or not rows:
+            raise gap
+        stats["gap"] = gap
     for session_date, row in rows:
         provider_timestamp = getattr(getattr(row, "name", None), "isoformat", None)
         provider_timestamp = provider_timestamp() if provider_timestamp else session_date.isoformat()
@@ -163,21 +171,29 @@ def collect_checkpoint(db, ident, *, start, end, dry_run, retry_delay, attempts=
     failures = []
     for attempt in range(1, attempts + 1):
         try:
-            stats = collect_one(db, **identity, start=start, end=end, dry_run=dry_run)
+            stats = collect_one(db, **identity, start=start, end=end, dry_run=dry_run, partial=True)
+            gap = stats.pop("gap", None)
             if dry_run:
                 db.rollback()
             else:
                 db.commit()
+            if gap:
+                gap.saved = stats if not dry_run else {}
+                raise gap
             LOG.info("collected %s %s attempt=%s %s", identity["symbol"], mic, attempt, stats)
             if failures:
                 stats["attempt_errors"] = failures
             return stats
         except Exception as exc:
-            db.rollback()
+            if not hasattr(exc, "saved"):
+                db.rollback()
             temporary = retryable_error(exc, end, mic=mic, start=start)
             retry = temporary and attempt < attempts
             failure = {**identity, "mic": mic, "attempt": attempt, "temporary": temporary,
                        "type": type(exc).__name__, "message": str(exc)[:500]}
+            if isinstance(exc, IncompleteYahooHistory):
+                failure["missing_sessions"] = [d.isoformat() for d in exc.missing_sessions]
+                failure["saved"] = getattr(exc, "saved", {})
             failures.append(failure)
             LOG.exception("EOD failure %s range=[%s,%s) retry=%s", failure, start, end, retry)
             if not retry:
